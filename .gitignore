@@ -1,0 +1,10 @@
+.Rhistory
+.RData
+.Rproj.user/
+*.Rproj
+.DS_Store
+*.shp
+*.dbf
+*.shx
+*.prj
+*.parquet

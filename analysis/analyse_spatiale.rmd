@@ -1,0 +1,1071 @@
+
+```{r}
+# =========================
+# 0) LIBRAIRIES + OPTIONS
+# =========================
+library(tidyverse)
+library(sf)
+library(arrow)
+library(stringr)
+library(ggplot2)
+library(ggrepel)
+library(geodata)     # GADM départements
+library(terra)       # nécessaire car geodata renvoie SpatVector
+library(units)
+library(stargazer)
+library(rnaturalearth)
+library(rnaturalearthdata)
+
+sf_use_s2(FALSE)     # évite certains bugs topo sur sf
+theme_map <- theme_void() +
+  theme(
+    plot.title = element_text(face="bold", size=16),
+    plot.subtitle = element_text(size=12),
+    legend.title = element_text(face="bold"),
+    legend.position = "right"
+  )
+
+dir.create("figures", showWarnings = FALSE)
+
+```
+```{r}
+
+# =========================
+# 1) IMPORT MAISONS (parquet) -> sf (EPSG:2154)
+# =========================
+maisons <- read_parquet("Data/maisons_geo.parquet")
+
+# geometry est une string du type "c(x, y)" -> extraction
+coord_mat <- str_match(maisons$geometry, "c\\(([0-9\\.eE\\-]+),\\s*([0-9\\.eE\\-]+)\\)")
+
+maisons_sf <- maisons %>%
+  mutate(
+    x = as.numeric(coord_mat[,2]),
+    y = as.numeric(coord_mat[,3])
+  ) %>%
+  filter(!is.na(x), !is.na(y)) %>%
+  st_as_sf(coords = c("x","y"), crs = 2154)
+
+# =========================
+# 2) IMPORT IREP (csv) -> sf (corrigé selon code_epsg)
+# =========================
+irep <- read_delim("Data/etablissements.csv", delim=";", show_col_types = FALSE)
+
+# Nettoyage base
+irep <- irep %>%
+  filter(!is.na(coordonnees_x), !is.na(coordonnees_y)) %>%
+  mutate(code_epsg = as.integer(code_epsg))
+
+# Séparer les points selon EPSG, puis tout repasser en 2154
+irep_sf_2154 <- irep %>%
+  filter(code_epsg == 2154) %>%
+  st_as_sf(coords = c("coordonnees_x","coordonnees_y"), crs = 2154)
+
+irep_sf_4326 <- irep %>%
+  filter(code_epsg == 4326) %>%
+  st_as_sf(coords = c("coordonnees_x","coordonnees_y"), crs = 4326) %>%
+  st_transform(2154)
+
+# (si jamais il existe d'autres EPSG, on les écarte proprement)
+irep_sf <- bind_rows(irep_sf_2154, irep_sf_4326)
+
+# =========================
+# 3) STANDARDISATION code_departement (pour joins + cartes)
+# =========================
+# maisons: souvent numeric -> on force en "01", "93", etc.
+maisons_sf <- maisons_sf %>%
+  mutate(
+    code_departement = as.character(code_departement),
+    code_departement = str_trim(code_departement),
+    code_departement = if_else(str_detect(code_departement, "^[0-9]+$"),
+                              str_pad(code_departement, 2, pad="0"),
+                              code_departement)
+  )
+
+# irep: souvent "01 " -> trim + pad
+irep_sf <- irep_sf %>%
+  mutate(
+    code_departement = as.character(code_departement),
+    code_departement = str_trim(code_departement),
+    code_departement = if_else(str_detect(code_departement, "^[0-9]+$"),
+                              str_pad(code_departement, 2, pad="0"),
+                              code_departement)
+  )
+
+# Vérifs rapides
+nrow(maisons_sf); nrow(irep_sf)
+
+```
+
+```{r distances, message=FALSE, warning=FALSE}
+# =========================
+# 4) DISTANCES maison -> IREP le + proche (en km)
+# =========================
+nearest_idx <- st_nearest_feature(maisons_sf, irep_sf)
+dist_m <- st_distance(maisons_sf, irep_sf[nearest_idx,], by_element = TRUE)
+
+maisons_sf <- maisons_sf %>%
+  mutate(dist_irep_km = as.numeric(dist_m) / 1000) %>%
+  mutate(
+    proche_1km  = dist_irep_km < 1,
+    proche_5km  = dist_irep_km < 5,
+    proche_10km = dist_irep_km < 10
+  )
+
+summary(maisons_sf$dist_irep_km)
+table(maisons_sf$proche_5km)
+
+```
+
+```{r}
+# =========================
+# 5) PRIX AU M² + LOG + FILTRES (cohérents)
+# =========================
+maisons_sf <- maisons_sf %>%
+  mutate(prix_m2 = valeur_fonciere / surface_reelle_bati_total) %>%
+  filter(
+    surface_reelle_bati_total > 20,
+    is.finite(prix_m2),
+    prix_m2 > 500,
+    prix_m2 < 20000
+  ) %>%
+  mutate(log_prix_m2 = log(prix_m2))
+
+summary(maisons_sf$prix_m2)
+summary(maisons_sf$log_prix_m2)
+
+```
+
+```{r dep_layer, message=FALSE, warning=FALSE}
+
+# =========================
+# 6) COUCHE "DEPARTEMENTS" (GADM level 2) + simplification
+# =========================
+# Télécharge au 1er lancement
+dep_spat <- geodata::gadm(country="FRA", level=2, path="Data")
+
+# Convertir en sf
+dep <- sf::st_as_sf(dep_spat)
+
+# garder une colonne "code_departement" utilisable
+# Sur GADM, le code dept FR est souvent dans HASC_2 du type "FR.XX"
+# -> on extrait la partie après "FR."
+dep <- dep %>%
+  mutate(
+    code_departement = str_extract(HASC_2, "(?<=FR\\.)[A-Z0-9]+")
+  )
+
+# Certains départements peuvent être "2A/2B" dans GADM.
+# Dans tes maisons, souvent c'est "20" ou "2A/2B" selon source.
+# On laisse tel quel, mais au moins la jointure est cohérente sur la majorité.
+
+# Pour cartes plus propres (optionnel): simplifier géométrie
+dep <- st_make_valid(dep)
+
+```
+```{r}
+# ============================
+# 7) STATISTIQUES DESCRIPTIVES
+# ============================
+
+# IMPORTANT : normaliser le code_departement pour tout le monde
+maisons_sf <- maisons_sf %>%
+  mutate(code_departement = stringr::str_pad(as.character(code_departement), 2, pad = "0"))
+
+irep_sf <- irep_sf %>%
+  mutate(code_departement = stringr::str_trim(code_departement)) %>%
+  mutate(code_departement = stringr::str_pad(code_departement, 2, pad = "0"))
+
+dep <- dep %>%
+  mutate(code_departement = stringr::str_trim(code_departement)) %>%
+  mutate(code_departement = stringr::str_pad(code_departement, 2, pad = "0"))
+
+# 7A) Immobilier : nb ventes + prix moyen/médian par département
+imm_dep <- maisons_sf %>%
+  st_drop_geometry() %>%
+  group_by(code_departement) %>%
+  summarise(
+    nb_ventes   = n(),
+    prix_m2_moy = mean(prix_m2, na.rm = TRUE),
+    prix_m2_med = median(prix_m2, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+summary(imm_dep$nb_ventes)
+summary(imm_dep$prix_m2_moy)
+
+# 7B) IREP : nb installations par département
+irep_dep <- irep_sf %>%
+  st_drop_geometry() %>%
+  group_by(code_departement) %>%
+  summarise(
+    nb_irep = n(),
+    .groups = "drop"
+  )
+
+summary(irep_dep$nb_irep)
+
+# 7C) Jointure (utile pour cartes / analyses)
+dep_data <- dep %>%
+  left_join(imm_dep, by = "code_departement") %>%
+  left_join(irep_dep, by = "code_departement")
+
+
+```
+```{r}
+dep2 <- dep %>%
+  mutate(
+    code_departement = as.character(CC_2)
+  )
+
+head(sort(unique(dep2$code_departement)), 10)
+
+dep_data <- dep2 %>%
+  left_join(imm_dep,  by = "code_departement") %>%
+  left_join(irep_dep, by = "code_departement")
+table(is.na(dep_data$nb_ventes))
+table(is.na(dep_data$prix_m2_moy))
+table(is.na(dep_data$nb_irep))
+
+```
+
+
+
+
+```{r}
+
+# =========================
+# 8) METROPOLES (simple, propres) - coords approx
+# =========================
+metros <- tibble(
+  nom = c("Paris","Lille","Strasbourg","Lyon","Marseille","Nice","Montpellier","Toulouse","Bordeaux","Nantes","Rennes"),
+  lon = c(2.3522,3.0573,7.7521,4.8357,5.3698,7.2620,3.8767,1.4442,-0.5792,-1.5536,-1.6778),
+  lat = c(48.8566,50.6292,48.5734,45.7640,43.2965,43.7102,43.6108,43.6047,44.8378,47.2184,48.1173)
+) %>%
+  st_as_sf(coords=c("lon","lat"), crs=4326) %>%
+  st_transform(2154)
+
+```
+
+```{r carte 1}
+ggplot(dep_data) + geom_sf(aes(fill = nb_ventes), color = "white", linewidth = 0.2) + scale_fill_viridis_c(option = "C", na.value = "grey90", name = "Nb ventes") + labs( title = "Immobilier : intensité des ventes par département", subtitle = "Nombre de transactions (choroplèthe)" ) + theme_minimal() + theme(legend.position = "right")
+```
+
+
+```{r carte1 quantil}
+dep_data2 <- dep_data %>%
+  mutate(nb_ventes_q = ntile(nb_ventes, 5))  # 5 classes
+
+ggplot(dep_data2) +
+  geom_sf(aes(fill = factor(nb_ventes_q)), color = "white", linewidth = 0.2) +
+  scale_fill_viridis_d(
+    option = "C",
+    direction = 1,
+    na.value = "grey90",
+    name = "Nombre de ventes\n(quantiles)"
+
+  ) +
+  labs(
+    title = "Immobilier : intensité des ventes par département",
+    subtitle = "Transactions immobilières – France métropolitaine, 2015–2022"
+
+  ) +
+  theme_void() +
+  theme(
+    legend.position = "right",
+    plot.title = element_text(face = "bold"),
+    plot.subtitle = element_text(color = "grey30")
+  )
+
+```
+```{r carte 2 quantil}
+dep_data2 <- dep_data %>%
+  mutate(nb_irep_q = cut_number(nb_irep, n = 5, labels = paste0("Q", 1:5)))
+
+ggplot(dep_data2) +
+  geom_sf(aes(fill = nb_irep_q), color = "white", linewidth = 0.2) +
+  scale_fill_viridis_d(option = "C", na.value = "grey90", name = "Nb IREP\n(quantiles)") +
+  labs(
+    title = "Installations polluantes : répartition par département",
+    subtitle = "Nombre d'installations IREP (classes en quantiles)"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "right")
+```
+
+
+```{r}
+ggplot(dep_data) +
+  geom_sf(aes(fill = nb_irep), color = "white", linewidth = 0.2) +
+  scale_fill_viridis_c(option = "C", na.value = "grey90", name = "Nb IREP") +
+  labs(
+    title = "Installations polluantes : répartition par département",
+    subtitle = "Nombre d'installations IREP (choroplèthe)"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "right")
+
+```
+
+
+
+```{r}
+set.seed(123)
+maisons_sample <- maisons_ll %>% slice_sample(n = 15000)
+irep_sample <- irep_ll %>% slice_sample(n = 5000)
+
+ggplot() +
+  geom_sf(data = dep2, fill = "grey97", color = "white", linewidth = 0.2) +
+
+  geom_sf(
+    data = maisons_sample,
+    aes(color = "Maisons (transactions)"),
+    alpha = 0.28,
+    size = 0.2
+  ) +
+
+  geom_sf(
+    data = irep_sample,
+    aes(color = "Installations IREP"),
+    alpha = 0.35,
+    size = 0.4
+  ) +
+
+  scale_color_manual(
+    name = "Couches",
+    values = c(
+      "Maisons (transactions)" = "purple",
+      "Installations IREP" = "red3"
+    )
+  ) +
+
+  coord_sf(xlim = c(-5, 10), ylim = c(41, 52), expand = FALSE) +
+
+  labs(
+    title = "Carte combinée : immobilier et installations polluantes",
+    subtitle = "Maisons et installations IREP (échantillonnage pour lisibilité)",
+    caption = "Double échantillonnage pour améliorer la lisibilité."
+  ) +
+
+  theme_minimal(base_size = 12) +
+  theme(
+    legend.position = "right",
+    legend.title = element_text(face = "bold"),
+    panel.grid.minor = element_blank(),
+    plot.title = element_text(face = "bold")
+  )
+
+
+
+```
+
+
+
+```{r carte zoom}
+# --- Préparer fond pays voisins (Europe) ---
+world <- ne_countries(scale = "medium", returnclass = "sf") %>%
+  st_transform(4326)
+
+# --- Mettre tes données dans le même CRS ---
+maisons_ll <- st_transform(maisons_sf, 4326)
+irep_ll    <- st_transform(irep_sf, 4326)
+
+# --- ZOOM "Nord" (cadre à ajuster si tu veux) ---
+xlim_zoom <- c(-1.5, 6.5)   # inclut Belgique + un bout Allemagne
+ylim_zoom <- c(48.5, 51.8)
+
+# --- (Option) échantillon maisons pour lisibilité ---
+set.seed(123)
+
+maisons_zoom <- maisons_ll %>%
+  filter(
+    st_coordinates(.)[,1] >= xlim_zoom[1],
+    st_coordinates(.)[,1] <= xlim_zoom[2],
+    st_coordinates(.)[,2] >= ylim_zoom[1],
+    st_coordinates(.)[,2] <= ylim_zoom[2]
+  ) %>%
+  slice_sample(n = 30000)
+
+
+irep_zoom <- irep_ll %>%
+  filter(st_coordinates(.)[,1] >= xlim_zoom[1],
+         st_coordinates(.)[,1] <= xlim_zoom[2],
+         st_coordinates(.)[,2] >= ylim_zoom[1],
+         st_coordinates(.)[,2] <= ylim_zoom[2])
+
+# --- Carte ---
+############################################
+# CARTE ZOOM NORD – Immobilier + IREP
+############################################
+
+ggplot() +
+  # Choroplèthe immobilier (nb ventes)
+  geom_sf(
+    data = dep_data,
+    aes(fill = nb_ventes),
+    color = "white",
+    linewidth = 0.2
+  ) +
+
+  # Installations IREP (points)
+  geom_sf(
+    data = irep_ll,
+    color = "black",
+    size = 0.6,
+    alpha = 0.4
+  ) +
+
+  # Zoom géographique Nord
+  coord_sf(
+    xlim = c(-1.5, 5),
+    ylim = c(48.3, 51.8),
+    expand = FALSE
+  ) +
+
+  # Palette lisible
+  scale_fill_viridis_c(
+    option = "C",
+    trans = "sqrt",
+    na.value = "grey90"
+  ) +
+
+  labs(
+    title = "Zoom Nord : marché immobilier et installations polluantes",
+    subtitle = "Nombre de transactions par département et installations IREP",
+    fill = "Nb ventes"
+  ) +
+
+  theme_minimal() +
+  theme(
+    panel.grid.major = element_line(color = "grey85"),
+    panel.background = element_rect(fill = "aliceblue"),
+    plot.title = element_text(face = "bold")
+  )
+
+```
+
+```{r}
+############################################
+# PRIX MÉDIAN AU M² PAR DÉPARTEMENT
+############################################
+
+prix_dep <- maisons_sf %>%
+  st_drop_geometry() %>%
+  group_by(code_departement) %>%
+  summarise(
+    prix_m2_median = median(prix_m2, na.rm = TRUE),
+    nb_ventes = n()
+  )
+dep_prix <- dep2 %>%
+  left_join(prix_dep, by = "code_departement")
+
+```
+
+
+```{r}
+
+irep_ll <- st_transform(irep_ll, st_crs(dep_data))
+irep_ll <- irep_ll %>%
+  filter(
+    st_coordinates(.)[,1] > -5  &
+    st_coordinates(.)[,1] < 10  &
+    st_coordinates(.)[,2] > 41  &
+    st_coordinates(.)[,2] < 52
+  )
+
+```
+
+
+```{r prix}
+
+ ggplot() +
+  geom_sf(
+    data = dep_data,
+    aes(fill = prix_m2_med),   # ← ton vrai nom
+    color = "white",
+    linewidth = 0.2
+  ) +
+  geom_sf(
+    data = irep_ll,
+    color = "black",
+    alpha = 0.25,
+    size = 0.15
+  ) +
+  scale_fill_viridis_c(
+    option = "plasma",
+    name = "Prix médian €/m²"
+  ) +
+  coord_sf(xlim = c(-5, 10), ylim = c(41, 52), expand = FALSE) +
+  labs(
+    title = "Prix immobilier et installations polluantes",
+    subtitle = "Prix médian au m² par département et localisation des IREP"
+  ) +
+  theme_minimal()
+
+  
+
+```
+
+
+```{r}
+# ============================================
+# 8) DISTANCE MAISON - INSTALLATION IREP
+# ============================================
+
+library(sf)
+library(dplyr)
+
+# 1) Projection Lambert 93
+maisons_l93 <- st_transform(maisons_sf, 2154)
+irep_l93    <- st_transform(irep_sf, 2154)
+
+# 2) Index de l'installation IREP la plus proche
+idx_nearest <- st_nearest_feature(maisons_l93, irep_l93)
+
+# 3) Calcul de la distance minimale (en mètres)
+maisons_l93$dist_irep_m <- st_distance(
+  maisons_l93,
+  irep_l93[idx_nearest, ],
+  by_element = TRUE
+)
+
+# 4) Conversion en kilomètres
+maisons_l93$dist_irep_km <- as.numeric(maisons_l93$dist_irep_m) / 1000
+
+# Vérification
+summary(maisons_l93$dist_irep_km)
+
+
+```
+
+```{r}
+# ============================================
+# 9) DUMMIES D'EXPOSITION IREP
+# ============================================
+
+# ============================================================
+# Graphique 1 — Distance aux installations polluantes (IREP)
+# ============================================================
+
+# 1) Variables indicatrices (UTILISÉES POUR LES RÉGRESSIONS)
+maisons_l93 <- maisons_l93 %>%
+  mutate(
+    irep_1km = as.integer(dist_irep_km <= 1),
+    irep_3km = as.integer(dist_irep_km <= 3),
+    irep_5km = as.integer(dist_irep_km <= 5)
+  )
+
+# Vérification (optionnelle mais propre)
+table(maisons_l93$irep_1km)
+table(maisons_l93$irep_3km)
+table(maisons_l93$irep_5km)
+
+# 2) Histogramme de diagnostic (ZOOM 0–10 km)
+ggplot(maisons_l93, aes(x = dist_irep_km)) +
+  geom_histogram(
+    bins = 40,
+    fill = "#4575b4",
+    color = "white"
+  ) +
+  coord_cartesian(xlim = c(0, 10)) +
+  labs(
+    title = "Distribution des distances aux installations polluantes (0–10 km)",
+    x = "Distance à l'installation IREP la plus proche (km)",
+    y = "Nombre de transactions"
+  ) +
+  theme_minimal()
+
+# 3) Création de classes de distance (ANALYSE DESCRIPTIVE)
+maisons_l93 <- maisons_l93 %>%
+  mutate(
+    dist_classe = case_when(
+      dist_irep_km <= 1 ~ "0–1 km",
+      dist_irep_km <= 3 ~ "1–3 km",
+      dist_irep_km <= 5 ~ "3–5 km",
+      dist_irep_km <= 10 ~ "5–10 km",
+      TRUE ~ "> 10 km"
+    )
+  )
+
+# 4) Statistiques par classe de distance
+stats_dist$dist_classe <- factor(
+  stats_dist$dist_classe,
+  levels = c("0–1 km", "1–3 km", "3–5 km", "5–10 km", "> 10 km")
+)
+
+
+ggplot(stats_dist, aes(x = dist_classe, y = prix_median)) +
+  geom_col(fill = "#d73027") +
+  labs(
+    title = "Prix médian au m² selon la distance aux installations polluantes",
+    x = "Distance à l'installation IREP la plus proche",
+    y = "Prix médian au m² (€)"
+  ) +
+  theme_minimal()
+
+```
+
+```{r}
+irep_dep_stats <- irep %>%
+  count(code_departement, name = "nb_installations") %>%
+  arrange(desc(nb_installations))
+
+head(irep_dep_stats, 10)
+
+irep_reg_stats <- irep %>%
+  count(region, name = "nb_installations") %>%
+  arrange(desc(nb_installations))
+
+irep_reg_stats
+irep_ape_stats <- irep %>%
+  count(libelle_ape, sort = TRUE)
+
+head(irep_ape_stats, 10)
+
+irep_polluant_stats <- irep %>%
+  count(libelle_eprtr, sort = TRUE)
+
+head(irep_polluant_stats, 10)
+
+
+
+```
+
+```{r}
+nrow(maisons)
+summary(maisons$prix_m2)
+ventes_dep <- maisons %>%
+  count(code_departement, name = "nb_ventes") %>%
+  arrange(desc(nb_ventes))
+
+head(ventes_dep, 10)
+summary(maisons$surface)
+summary(maisons$nb_pieces)
+table(maisons$type_bien)
+maisons_l93 %>%
+  group_by(irep_3km) %>%
+  summarise(
+    prix_median = median(prix_m2, na.rm = TRUE),
+    prix_moyen  = mean(prix_m2, na.rm = TRUE),
+    nb_ventes   = n()
+  )
+
+```
+
+```{r}
+names(data_reg)
+
+
+```
+
+
+```{r}
+
+names(data_reg)
+
+
+```
+
+
+
+
+
+```{r}
+
+# =========================
+# 12) RÉGRESSIONS (2 ou 3 modèles MAX, comme tu veux)
+
+m6_complet <- maisons_clc_clean %>% sf::st_drop_geometry()
+
+
+data_reg <- m6_complet %>% dplyr::sample_n(50000)
+
+m_base <- lm(
+  log_prix_m2 ~ 
+    surface_reelle_bati_total +
+    nombre_pieces_principales +
+    clc_group +
+    annee_mutation +
+    factor(code_departement),
+  data = data_reg
+)
+
+
+m_dist <- lm(
+  log_prix_m2 ~ 
+    dist_irep_km +
+    surface_reelle_bati_total +
+    nombre_pieces_principales +
+    clc_group +
+    annee_mutation +
+    factor(code_departement),
+  data = data_reg
+)
+
+m_dummy <- lm(
+  log_prix_m2 ~ 
+    proche_5km +
+    surface_reelle_bati_total +
+    nombre_pieces_principales +
+    clc_group +
+    annee_mutation +
+    factor(code_departement),
+  data = data_reg
+)
+
+m_access <- lm(
+  log_prix_m2 ~
+    dist_irep_km +
+    surface_reelle_bati_total +
+    nombre_pieces_principales +
+    clc_group +
+    distance.gare +
+    distance.ecoles +
+    distance.magasins +
+    annee_mutation +
+    factor(code_departement),
+  data = data_reg
+)
+
+
+stargazer(
+  m_base, m_dist, m_dummy, 
+  type = "text",
+  column.labels = c("Base", "Distance", "Proximité < 5 km"),
+  title = "Déterminants des prix immobiliers et effet des installations polluantes",
+  dep.var.labels = "Log du prix au m²",
+  omit = "factor\\(code_departement\\)",
+  keep.stat = c("n", "rsq", "adj.rsq")
+)
+
+
+
+```
+
+```{r}
+m_nofe <- lm(
+  log_prix_m2 ~
+    surface_reelle_bati_total +
+    nombre_pieces_principales +
+    clc_group +
+    annee_mutation,
+  data = data_reg
+)
+
+
+stargazer(
+  m_nofe, m_base,
+  column.labels = c("Sans effets fixes", "Avec effets fixes"),
+  omit = "factor\\(code_departement\\)",
+  type = "text"
+)
+
+```
+
+
+
+
+
+
+
+```{r}
+ls()[sapply(ls(), function(x) inherits(get(x), "sf"))]
+
+```
+
+
+```{r}
+
+
+# Chargement du CLC 2012 (France entière)
+clc <- st_read("Data/CLC12_FR_RGF.shp")
+
+# Vérification
+clc
+st_crs(clc)
+# Sécurité : même projection
+st_crs(maisons_sf)
+st_crs(clc)
+
+# Jointure spatiale : chaque maison reçoit sa classe CLC
+maisons_clc <- st_join(
+  maisons_sf,
+  clc,
+  join = st_within
+)
+table(maisons_clc$CODE_12, useNA = "ifany")
+
+```
+
+
+
+
+```{r}
+maisons_clc <- maisons_clc %>%
+  mutate(
+    clc_group = case_when(
+      CODE_12 >= 100 & CODE_12 < 200 ~ "Urbain",
+      CODE_12 >= 200 & CODE_12 < 300 ~ "Agricole",
+      CODE_12 >= 300 & CODE_12 < 400 ~ "Naturel",
+      CODE_12 >= 400 & CODE_12 < 500 ~ "Zones humides",
+      CODE_12 >= 500 & CODE_12 < 600 ~ "Eau",
+      TRUE ~ NA_character_
+    )
+  )
+
+table(maisons_clc$clc_group)
+
+```
+
+
+
+```{r}
+maisons_clc %>%
+  group_by(clc_group) %>%
+  summarise(
+    prix_median = median(prix_m2, na.rm = TRUE),
+    prix_moyen = mean(prix_m2, na.rm = TRUE),
+    nb_ventes = n()
+  )
+
+```
+
+```{r}
+# ============================================================
+# Graphique 3 — Interaction distance × CLC
+# ============================================================
+
+# 1) On part de la base propre CLC
+maisons_interaction <- maisons_clc_clean %>%
+  filter(
+    !is.na(clc_group),
+    !is.na(dist_irep_km),
+    prix_m2 > 0,
+    prix_m2 < 8000
+  ) %>%
+  mutate(
+    dist_classe = case_when(
+      dist_irep_km <= 1 ~ "0–1 km",
+      dist_irep_km <= 3 ~ "1–3 km",
+      dist_irep_km <= 5 ~ "3–5 km",
+      dist_irep_km <= 10 ~ "5–10 km",
+      TRUE ~ "> 10 km"
+    )
+  )
+
+# 2) Statistiques agrégées : médiane par distance × CLC
+stats_interaction <- maisons_interaction %>%
+  group_by(dist_classe, clc_group) %>%
+  summarise(
+    prix_median = median(prix_m2, na.rm = TRUE),
+    nb_ventes = n(),
+    .groups = "drop"
+  )
+
+# 3) Ordre logique des classes de distance
+stats_interaction$dist_classe <- factor(
+  stats_interaction$dist_classe,
+  levels = c("0–1 km", "1–3 km", "3–5 km", "5–10 km", "> 10 km")
+)
+
+# 4) Graphique d’interaction
+ggplot(stats_interaction,
+       aes(x = dist_classe, y = prix_median, color = clc_group, group = clc_group)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  scale_color_manual(
+    values = c(
+      "Urbain" = "#d73027",
+      "Agricole" = "#fee08b",
+      "Naturel" = "#91bfdb",
+      "Eau" = "#4575b4",
+      "Zones humides" = "#66c2a5"
+    )
+  ) +
+  labs(
+    title = "Prix médian au m² selon la distance aux installations polluantes\net le type d’occupation du sol (CLC)",
+    x = "Distance à l'installation IREP la plus proche",
+    y = "Prix médian au m² (€)",
+    color = "Occupation du sol"
+  ) +
+  theme_minimal()
+
+```
+
+
+```{r}
+stats_prix_clc <- maisons_clc_clean %>%
+  group_by(clc_group) %>%
+  summarise(
+    prix_median = median(prix_m2, na.rm = TRUE),
+    nb_ventes = n()
+  )
+
+
+ggplot(stats_prix_clc, aes(x = clc_group, y = prix_median, fill = clc_group)) +
+  geom_col() +
+  
+
+  scale_fill_manual(
+    values = c(
+      "Urbain" = "#d73027",
+      "Agricole" = "#fee08b",
+      "Naturel" = "#91bfdb",
+      "Eau" = "#4575b4",
+      "Zones humides" = "#66c2a5"
+    )
+  ) +
+  labs(
+    title = "Prix médian au m² selon l’occupation du sol (CLC)",
+    x = "Occupation du sol",
+    y = "Prix médian au m² (€)"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+
+```
+
+
+```{r}
+# ============================================================
+# Graphique 2 — Boxplot prix au m² selon l’occupation du sol (CLC)
+# ============================================================
+
+# 1) Nettoyage léger pour la lisibilité
+maisons_clc_clean2 <- maisons_clc_clean %>%
+  filter(
+    !is.na(clc_group),
+    prix_m2 > 0,
+    prix_m2 < 8000
+  )
+
+# 2) Ordre logique des catégories (facultatif mais propre)
+maisons_clc_clean2$clc_group <- factor(
+  maisons_clc_clean2$clc_group,
+  levels = c("Agricole", "Naturel", "Urbain", "Zones humides", "Eau")
+)
+
+# 3) Boxplot propre et lisible
+ggplot(maisons_clc_clean2, aes(x = clc_group, y = prix_m2, fill = clc_group)) +
+  geom_boxplot(outlier.alpha = 0.15, width = 0.6) +
+  coord_cartesian(ylim = c(0, 4000)) +
+  scale_fill_manual(
+    values = c(
+      "Urbain" = "#d73027",
+      "Agricole" = "#fee08b",
+      "Naturel" = "#91bfdb",
+      "Eau" = "#4575b4",
+      "Zones humides" = "#66c2a5"
+    )
+  ) +
+  labs(
+    title = "Distribution des prix au m² selon l’occupation du sol (CLC)",
+    x = "Occupation du sol",
+    y = "Prix au m² (€)"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "none")
+
+
+```
+
+
+
+```{r}
+st_crs(clc)
+st_crs(maisons_sf)
+
+```
+
+```{r}
+names(maisons_clc_zoom)
+
+```
+
+
+```{r}
+ggplot() +
+
+  # Fond départements
+  geom_sf(
+    data = dep2_zoom,
+    fill = "grey96",
+    color = "white",
+    linewidth = 0.2
+  ) +
+
+  # Transactions immobilières (PRIORITÉ VISUELLE)
+  geom_sf(
+    data = maisons_samp,
+    aes(color = clc_group),
+    size = 0.35,
+    alpha = 0.7
+  ) +
+
+  # IREP (second plan, discret)
+  geom_sf(
+    data = irep_samp,
+    color = "black",
+    size = 0.35,
+    alpha = 0.35
+  ) +
+
+  # Palette claire et contrastée
+  scale_color_manual(
+    name = "Occupation du sol (CLC – niveau 1)",
+    values = c(
+      "Urbain"        = "#d73027",
+      "Agricole"      = "#fdae61",
+      "Forêt"         = "#1a9850",
+      "Zones humides" = "#74add1",
+      "Eau"           = "#4575b4"
+    )
+  ) +
+
+  coord_sf(
+    xlim = c(bbox_nord["xmin"], bbox_nord["xmax"]),
+    ylim = c(bbox_nord["ymin"], bbox_nord["ymax"]),
+    expand = FALSE
+  ) +
+
+  labs(
+    title = "Transactions immobilières et occupation du sol dans le Nord de la France",
+    subtitle = "Transactions échantillonnées (couleur CLC) et installations industrielles IREP",
+    caption = "Transactions (n = 20 000) ; IREP (n = 3 000). Source : DVF, CLC, IREP."
+  ) +
+
+ theme_minimal(base_size = 13) +
+theme(
+  plot.title = element_text(face = "bold", size = 16),
+  plot.subtitle = element_text(size = 12, color = "grey30"),
+  panel.grid.minor = element_blank(),
+
+  legend.position = "bottom",
+  legend.direction = "horizontal",
+  legend.title = element_text(size = 11),
+  legend.text = element_text(size = 10),
+
+  plot.margin = margin(10, 10, 10, 10)
+)
+
+
+```
+```{r}
+maisons_clc_clean <- maisons_clc %>%
+  filter(
+    !is.na(prix_m2),
+    prix_m2 > 0,
+    !is.na(clc_group)
+  )
+
+```
+
+```{r}
+
+```
+
+
+
+
+
