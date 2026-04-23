@@ -13,21 +13,32 @@ Ce projet exploite les données du registre IREP (Inspection des Installations C
 ```
 analyse-spatiale/
 ├── analysis/
-│   └── analyse_spatiale.rmd    # Analyse complète (R Markdown)
+│   └── analyse_spatiale.rmd          # Analyse complète (R Markdown)
 ├── data/
-│   ├── etablissements.csv      # Liste des établissements industriels
-│   ├── emissions.csv           # Émissions atmosphériques
-│   ├── rejets.csv              # Rejets dans l'eau
-│   ├── Prelevements.csv        # Prélèvements d'eau
+│   ├── etablissements.csv            # Liste des établissements industriels
+│   ├── emissions.csv                 # Émissions atmosphériques
+│   ├── rejets.csv                    # Rejets dans l'eau
+│   ├── Prelevements.csv              # Prélèvements d'eau
 │   ├── Prod_dechets_dangereux.csv
 │   ├── Prod_dechets_non_dangereux.csv
 │   ├── Trait_dechets_dangereux.csv
-│   └── Trait_dechets_non_dangereux.csv
+│   ├── Trait_dechets_non_dangereux.csv
+│   ├── [à télécharger] maisons_geo.parquet   # ~367 Mo
+│   └── [à télécharger] CLC12_FR_RGF.shp      # ~414 Mo
 ├── outputs/
-│   ├── Rapport.pdf             # Rapport d'analyse
-│   └── presentation.pdf        # Présentation des résultats
+│   ├── Rapport.pdf                   # Rapport d'analyse
+│   └── presentation.pdf              # Présentation des résultats
 └── README.md
 ```
+
+## ⚠️ Données volumineuses non incluses
+
+Deux fichiers dépassent la limite GitHub (100 Mo) et doivent être placés manuellement dans `data/` :
+
+| Fichier | Taille | Source |
+|---------|--------|--------|
+| `maisons_geo.parquet` | ~367 Mo | [DVF+ — data.gouv.fr](https://www.data.gouv.fr/fr/datasets/demandes-de-valeurs-foncieres-geolocalisees/) |
+| `CLC12_FR_RGF.shp` | ~414 Mo | [Corine Land Cover 2012 — Copernicus](https://land.copernicus.eu/pan-european/corine-land-cover/clc-2012) |
 
 ## Méthodologie
 

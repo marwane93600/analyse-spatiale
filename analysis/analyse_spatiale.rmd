@@ -33,7 +33,7 @@ dir.create("figures", showWarnings = FALSE)
 # =========================
 # 1) IMPORT MAISONS (parquet) -> sf (EPSG:2154)
 # =========================
-maisons <- read_parquet("Data/maisons_geo.parquet")
+maisons <- read_parquet("data/maisons_geo.parquet")
 
 # geometry est une string du type "c(x, y)" -> extraction
 coord_mat <- str_match(maisons$geometry, "c\\(([0-9\\.eE\\-]+),\\s*([0-9\\.eE\\-]+)\\)")
@@ -49,7 +49,7 @@ maisons_sf <- maisons %>%
 # =========================
 # 2) IMPORT IREP (csv) -> sf (corrigé selon code_epsg)
 # =========================
-irep <- read_delim("Data/etablissements.csv", delim=";", show_col_types = FALSE)
+irep <- read_delim("data/etablissements.csv", delim=";", show_col_types = FALSE)
 
 # Nettoyage base
 irep <- irep %>%
@@ -778,7 +778,7 @@ ls()[sapply(ls(), function(x) inherits(get(x), "sf"))]
 
 
 # Chargement du CLC 2012 (France entière)
-clc <- st_read("Data/CLC12_FR_RGF.shp")
+clc <- st_read("data/CLC12_FR_RGF.shp")
 
 # Vérification
 clc
